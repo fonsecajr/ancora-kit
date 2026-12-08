@@ -86,6 +86,7 @@ fn engine_pins_captures_enforces_drift_and_unpins_via_guard() {
                 tolerance_px: 2,
                 restore_cooldown_ms: 100,
                 organize_maximized: false,
+                switch_to_desktop: true,
                 stabilize_asserts: 1,
                 flash_on_change: false,
             })

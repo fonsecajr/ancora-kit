@@ -67,4 +67,5 @@ You do not have to run `AnchorEngine` if you only need part of the kit:
 - **Stabilization asserts**: Newly pinned windows or windows returning from a desktop switch receive a short burst of decaying one-shot re-asserts (`350 ms`, `500 ms`, `1200 ms`), then fall back to pure event-driven hooks (`0% CPU`).
 - **Edge-preserving coordinates**: `rect_on_monitor` preserves exact captured coordinates even when DWM borders slightly overhang a monitor edge; clamping only activates if the saved rectangle is completely off-monitor.
 - **Maximized window respect**: When `PinPolicy::organize_maximized` is `false` (default), maximized windows pause automatic geometry and desktop enforcement until restored.
+- **Follow to target desktop on pin**: When `PinPolicy::switch_to_desktop` is `true` (default) and a newly pinned window is moved to another virtual desktop, the STA worker switches the active desktop to match and emits `PinEvent::DesktopSwitched`.
 - **Pinned-to-all-desktops respect**: Windows pinned across all Windows virtual desktops (`DESKTOP_ID_ALL_WINDOWS` / `DESKTOP_ID_ALL_APPS`) are never forcibly yanked back to a single desktop.

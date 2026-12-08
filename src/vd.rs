@@ -557,16 +557,21 @@ impl VirtualDesktops {
 
     /// Switches the active visible desktop to the 1-based `index`.
     pub fn switch_desktop(&self, index: usize) -> Result<()> {
+        let list = self.desktops()?;
+        let d = index
+            .checked_sub(1)
+            .and_then(|i| list.get(i))
+            .ok_or(Error::DesktopNotFound)?;
+        self.switch_desktop_by_id(d.id)
+    }
+
+    /// Switches the active visible desktop to the desktop identified by `target`.
+    pub fn switch_desktop_by_id(&self, target: DesktopId) -> Result<()> {
         unsafe {
-            let list = self.desktops()?;
-            let d = index
-                .checked_sub(1)
-                .and_then(|i| list.get(i))
-                .ok_or(Error::DesktopNotFound)?;
             let array = ComPtr(internal_get_desktops(self.internal.ptr())?);
             for i in 0..objarray_get_count(array.ptr())? {
                 let dd = ComPtr(objarray_get_at(array.ptr(), i, &self.set.desktop)?);
-                if vd_get_id(dd.ptr())? == d.id.as_guid() {
+                if vd_get_id(dd.ptr())? == target.as_guid() {
                     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
                         core::mem::transmute(slot(self.internal.ptr(), VDMI_SWITCH_DESKTOP));
                     f(self.internal.ptr(), dd.ptr()).ok()?;

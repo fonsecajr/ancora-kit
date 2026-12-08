@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::error::{Error, Result};
 use crate::geometry::{
     Anchor, PinPolicy, Rect, can_organize_geometry, cooldown_remaining, rect_on_monitor,
+    should_switch_to_desktop,
 };
 use crate::vd::{DesktopId, DesktopInfo, resolve_in_list};
 use crate::vdworker::VdWorker;
@@ -63,6 +64,7 @@ pub enum PinEvent {
     Unpinned { handle: WindowHandle },
     RectRestored { handle: WindowHandle, target: Rect },
     DesktopRestored { handle: WindowHandle, target: DesktopId },
+    DesktopSwitched { handle: WindowHandle, target: DesktopId },
     WindowDestroyed { handle: WindowHandle },
 }
 
@@ -382,6 +384,11 @@ impl AnchorEngine {
     pub fn switch_desktop(&self, index: usize) -> Result<()> {
         self.inner.vd.switch_desktop(index)
     }
+
+    /// Switches to the virtual desktop identified by `target`.
+    pub fn switch_desktop_by_id(&self, target: DesktopId) -> Result<()> {
+        self.inner.vd.switch_desktop_by_id(target)
+    }
 }
 
 /// RAII guard returned by [`AnchorEngine::pin_scoped`].
@@ -503,7 +510,7 @@ impl EngineRuntime {
                     let res = if !self.tracked.contains_key(&handle.as_raw()) {
                         Err(Error::InvalidWindow)
                     } else {
-                        self.enforce_both(handle, false);
+                        self.enforce_both(handle, false, false);
                         Ok(())
                     };
                     let _ = reply.send(res);
@@ -516,7 +523,7 @@ impl EngineRuntime {
                         .map(WindowHandle::from_raw)
                         .collect();
                     for h in handles {
-                        self.enforce_both(h, false);
+                        self.enforce_both(h, false, false);
                     }
                 }
                 Command::SetPolicy(policy) => {
@@ -555,7 +562,7 @@ impl EngineRuntime {
                 last_restore_ms: 0,
             },
         );
-        self.enforce_both(handle, true);
+        self.enforce_both(handle, true, true);
         if asserts > 0 {
             self.schedule(handle.as_raw(), TimerKind::Reanchor, 350);
         }
@@ -580,12 +587,12 @@ impl EngineRuntime {
         Ok(())
     }
 
-    fn enforce_both(&mut self, handle: WindowHandle, bypass_cooldown: bool) {
-        self.enforce_desktop(handle);
+    fn enforce_both(&mut self, handle: WindowHandle, bypass_cooldown: bool, follow_on_pin: bool) {
+        self.enforce_desktop(handle, follow_on_pin);
         self.enforce_rect(handle, bypass_cooldown);
     }
 
-    fn enforce_desktop(&mut self, handle: WindowHandle) {
+    fn enforce_desktop(&mut self, handle: WindowHandle, follow_on_pin: bool) {
         let Some(anchor) = self.tracked.get(&handle.as_raw()).map(|t| t.anchor.clone()) else {
             return;
         };
@@ -603,9 +610,16 @@ impl EngineRuntime {
         match self.vd.window_desktop_id(handle) {
             Some(cur) if cur == target || cur.is_pinned_all_desktops() => {}
             _ => {
-                self.vd.move_window_async(handle, target);
+                let switch_to = should_switch_to_desktop(
+                    follow_on_pin,
+                    self.policy.switch_to_desktop,
+                );
+                self.vd.move_window_and_switch_async(handle, target, switch_to);
                 self.schedule(handle.as_raw(), TimerKind::Reanchor, 400);
                 self.emit(PinEvent::DesktopRestored { handle, target });
+                if switch_to {
+                    self.emit(PinEvent::DesktopSwitched { handle, target });
+                }
             }
         }
     }
@@ -690,7 +704,7 @@ impl EngineRuntime {
                     0
                 };
                 if win::is_window(handle) && self.tracked.contains_key(&raw) {
-                    self.enforce_both(handle, false);
+                    self.enforce_both(handle, false, false);
                     if more > 0 {
                         self.schedule(raw, TimerKind::Reanchor, if more > 2 { 500 } else { 1200 });
                     }
@@ -721,10 +735,10 @@ impl EngineRuntime {
                 self.enforce_rect(handle, false);
             }
             EVENT_OBJECT_FOCUS if id_object == OBJID_WINDOW.0 => {
-                self.enforce_desktop(handle);
+                self.enforce_desktop(handle, false);
             }
             EVENT_SYSTEM_FOREGROUND => {
-                self.enforce_desktop(handle);
+                self.enforce_desktop(handle, false);
             }
             _ => {}
         }

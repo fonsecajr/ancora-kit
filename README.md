@@ -10,6 +10,7 @@
   - Stabilization re-asserts after initial pin or desktop switch.
   - Preserves exact captured geometry even across monitor edges (only clamps if completely off-screen).
   - Respects maximized windows by default (`organize_maximized = false`).
+  - Automatically switches to the target virtual desktop when a newly pinned window is directed there (`switch_to_desktop = true` by default).
   - Dedicated STA worker thread for shell COM so your UI thread never deadlocks.
 - **Framework-agnostic**: accepts raw `HWND` (`isize` / `*mut c_void` / `windows::Win32::Foundation::HWND`), so it drops cleanly into `winit`, `eframe`/`egui`, `tauri`, `slint`, `iced`, or raw Win32.
 

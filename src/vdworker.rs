@@ -15,12 +15,14 @@ enum Job {
     MoveWindow {
         handle: WindowHandle,
         target: DesktopId,
+        switch_to: bool,
         reply: Option<mpsc::Sender<Result<()>>>,
     },
     RefreshDesktops(mpsc::Sender<Result<Vec<DesktopInfo>>>),
     WindowDesktop(WindowHandle, mpsc::Sender<Option<DesktopId>>),
     CurrentDesktop(mpsc::Sender<Option<DesktopId>>),
     SwitchDesktop(usize, mpsc::Sender<Result<()>>),
+    SwitchDesktopById(DesktopId, mpsc::Sender<Result<()>>),
     CreateDesktop(Option<String>, mpsc::Sender<Result<DesktopInfo>>),
     RemoveDesktop(usize, mpsc::Sender<Result<()>>),
     RenameDesktop(usize, String, mpsc::Sender<Result<()>>),
@@ -62,12 +64,23 @@ impl VdWorker {
                         Job::MoveWindow {
                             handle,
                             target,
+                            switch_to,
                             reply,
                         } => {
+                            let mut moved = false;
                             let res = match vd.window_desktop_id(handle) {
                                 Some(cur) if cur == target || cur.is_pinned_all_desktops() => Ok(()),
-                                _ => vd.move_window_to_desktop(handle, target),
+                                _ => {
+                                    let r = vd.move_window_to_desktop(handle, target);
+                                    if r.is_ok() {
+                                        moved = true;
+                                    }
+                                    r
+                                }
                             };
+                            if moved && switch_to && vd.current_desktop_id() != Some(target) {
+                                let _ = vd.switch_desktop_by_id(target);
+                            }
                             if let Some(r) = reply {
                                 let _ = r.send(res);
                             }
@@ -87,6 +100,9 @@ impl VdWorker {
                         }
                         Job::SwitchDesktop(index, reply) => {
                             let _ = reply.send(vd.switch_desktop(index));
+                        }
+                        Job::SwitchDesktopById(target, reply) => {
+                            let _ = reply.send(vd.switch_desktop_by_id(target));
                         }
                         Job::CreateDesktop(name, reply) => {
                             let res = vd.create_desktop(name.as_deref());
@@ -167,9 +183,21 @@ impl VdWorker {
 
     /// Enqueues a non-blocking move of `handle` to `target`.
     pub fn move_window_async(&self, handle: impl Into<WindowHandle>, target: DesktopId) {
+        self.move_window_and_switch_async(handle, target, false);
+    }
+
+    /// Enqueues a non-blocking move of `handle` to `target`, optionally switching the
+    /// active virtual desktop to `target` right after the move succeeds.
+    pub fn move_window_and_switch_async(
+        &self,
+        handle: impl Into<WindowHandle>,
+        target: DesktopId,
+        switch_to: bool,
+    ) {
         let _ = self.send(Job::MoveWindow {
             handle: handle.into(),
             target,
+            switch_to,
             reply: None,
         });
     }
@@ -180,6 +208,7 @@ impl VdWorker {
         self.send(Job::MoveWindow {
             handle: handle.into(),
             target,
+            switch_to: false,
             reply: Some(tx),
         })?;
         rx.recv().map_err(|_| Error::EngineStopped)?
@@ -189,6 +218,13 @@ impl VdWorker {
     pub fn switch_desktop(&self, index: usize) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.send(Job::SwitchDesktop(index, tx))?;
+        rx.recv().map_err(|_| Error::EngineStopped)?
+    }
+
+    /// Switches to the virtual desktop identified by `target`.
+    pub fn switch_desktop_by_id(&self, target: DesktopId) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Job::SwitchDesktopById(target, tx))?;
         rx.recv().map_err(|_| Error::EngineStopped)?
     }
 

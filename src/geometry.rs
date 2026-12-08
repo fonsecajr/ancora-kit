@@ -201,10 +201,19 @@ pub struct PinPolicy {
     pub restore_cooldown_ms: u64,
     /// Whether to enforce geometry/desktop while a window is maximized (default: `false`).
     pub organize_maximized: bool,
+    /// Switch the active virtual desktop to the target desktop when a window is pinned
+    /// and moved to another virtual desktop (default: `true`).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub switch_to_desktop: bool,
     /// Number of stabilization re-asserts after initial pin or desktop switch (default: `4`).
     pub stabilize_asserts: u32,
     /// Flash the window white on pin/unpin (requires `flash` feature; default: `false`).
     pub flash_on_change: bool,
+}
+
+#[cfg(feature = "serde")]
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for PinPolicy {
@@ -213,10 +222,17 @@ impl Default for PinPolicy {
             tolerance_px: 2,
             restore_cooldown_ms: 600,
             organize_maximized: false,
+            switch_to_desktop: true,
             stabilize_asserts: 4,
             flash_on_change: false,
         }
     }
+}
+
+/// Returns `true` if the active virtual desktop should switch to follow a window
+/// being directed to its target desktop.
+pub const fn should_switch_to_desktop(follow_on_pin: bool, switch_enabled: bool) -> bool {
+    follow_on_pin && switch_enabled
 }
 
 /// Computes the target absolute [`Rect`] for `anchor` on `monitor`.
@@ -297,6 +313,15 @@ mod tests {
         let anchor = Anchor::new(4000, 2000, 800, 600);
         let r = rect_on_monitor(mon, &anchor);
         assert_eq!(r, Rect::from_xywh(1120, 480, 800, 600));
+    }
+
+    #[test]
+    fn switch_to_desktop_defaults_to_enabled_and_only_runs_on_pin() {
+        assert!(PinPolicy::default().switch_to_desktop);
+        assert!(should_switch_to_desktop(true, true));
+        assert!(!should_switch_to_desktop(true, false));
+        assert!(!should_switch_to_desktop(false, true));
+        assert!(!should_switch_to_desktop(false, false));
     }
 
     #[test]
