@@ -160,7 +160,7 @@ struct GuidSet {
 #[rustfmt::skip]
 const GUID_SETS: &[GuidSet] = &[
     GuidSet {
-        name: "win11-22h2..25h2",
+        name: "win11-22h2..26h2",
         internal: guid(0x53F5CA0B, 0x158F, 0x4124, [0x90, 0x0C, 0x05, 0x71, 0x58, 0x06, 0x0B, 0x27]),
         desktop:  guid(0x3F07F4BE, 0xB107, 0x441A, [0xAF, 0x0F, 0x39, 0xD8, 0x25, 0x29, 0x07, 0x2C]),
         views:    guid(0x1841C6D7, 0x4F9D, 0x42C0, [0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5]),
@@ -405,7 +405,38 @@ pub struct VirtualDesktops {
     set: &'static GuidSet,
 }
 
+/// Returns `true` when `err` looks like a transient Windows shell/COM error
+/// (e.g. `explorer.exe` still starting after a Windows Update reboot or restarting).
+pub fn is_transient_com_error(err: &Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("0x80040154") // REGDB_E_CLASSNOTREG (ImmersiveShell not registered yet)
+        || msg.contains("0x80080005") // CO_E_SERVER_EXEC_FAILURE
+        || msg.contains("0x800706ba") // RPC_S_SERVER_UNAVAILABLE
+        || msg.contains("0x80010108") // RPC_E_DISCONNECTED
+        || msg.contains("0x8001010a") // RPC_E_SERVERCALL_RETRYLATER
+        || msg.contains("0x800706be") // RPC_S_CALL_FAILED
+        || msg.contains("0x80004005") // E_FAIL (transient during shell restart)
+}
+
 impl VirtualDesktops {
+    /// Initializes COM (STA) on the current thread, retrying with backoff up to `timeout`
+    /// if the Windows shell (`explorer.exe` / `ImmersiveShell`) is still starting up.
+    pub fn init_with_retry(timeout: std::time::Duration) -> Result<Self> {
+        let start = std::time::Instant::now();
+        let mut delay = std::time::Duration::from_millis(500);
+        loop {
+            match Self::init() {
+                Ok(v) => return Ok(v),
+                Err(e) if is_transient_com_error(&e) && start.elapsed() < timeout => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(std::time::Duration::from_secs(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Initializes COM (STA) on the current thread and probes the active Windows build's GUID set.
     pub fn init() -> Result<Self> {
         unsafe {

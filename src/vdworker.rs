@@ -6,9 +6,10 @@
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::vd::{DesktopId, DesktopInfo, VirtualDesktops};
+use crate::vd::{DesktopId, DesktopInfo, VirtualDesktops, is_transient_com_error};
 use crate::win::WindowHandle;
 
 enum Job {
@@ -48,18 +49,86 @@ impl VdWorker {
         let join = std::thread::Builder::new()
             .name("ancora-kit-vd".into())
             .spawn(move || {
-                let vd = match VirtualDesktops::init() {
-                    Ok(v) => v,
+                let mut vd: Option<VirtualDesktops> = match VirtualDesktops::init() {
+                    Ok(v) => {
+                        let initial = v.desktops().unwrap_or_default();
+                        *cache_bg.lock().unwrap() = initial.clone();
+                        let _ = ready_tx.send(Ok(initial));
+                        Some(v)
+                    }
+                    Err(e) if is_transient_com_error(&e) => {
+                        // Explorer / ImmersiveShell is still booting (e.g. after Windows Update):
+                        // do not crash or block caller; keep reconnecting in background.
+                        let _ = ready_tx.send(Ok(Vec::new()));
+                        None
+                    }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let initial = vd.desktops().unwrap_or_default();
-                *cache_bg.lock().unwrap() = initial.clone();
-                let _ = ready_tx.send(Ok(initial));
 
-                for job in rx {
+                let mut last_reconnect = Instant::now();
+                let try_connect = |vd: &mut Option<VirtualDesktops>,
+                                   last: &mut Instant,
+                                   cache_bg: &Arc<Mutex<Vec<DesktopInfo>>>,
+                                   force: bool| {
+                    if vd.is_some() {
+                        return;
+                    }
+                    if !force && last.elapsed() < Duration::from_millis(500) {
+                        return;
+                    }
+                    *last = Instant::now();
+                    if let Ok(v) = VirtualDesktops::init() {
+                        if let Ok(list) = v.desktops() {
+                            *cache_bg.lock().unwrap() = list;
+                        }
+                        *vd = Some(v);
+                    }
+                };
+
+                loop {
+                    let job = if vd.is_none() {
+                        match rx.recv_timeout(Duration::from_millis(750)) {
+                            Ok(j) => j,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                try_connect(&mut vd, &mut last_reconnect, &cache_bg, false);
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
+
+                    try_connect(&mut vd, &mut last_reconnect, &cache_bg, false);
+
+                    macro_rules! with_vd {
+                        ($op:expr) => {{
+                            let first = match vd.as_ref() {
+                                Some(v) => $op(v),
+                                None => Err(Error::VirtualDesktopUnsupported(
+                                    "Windows shell COM not ready yet".into(),
+                                )),
+                            };
+                            match first {
+                                Err(ref e) if is_transient_com_error(e) => {
+                                    vd = None;
+                                    try_connect(&mut vd, &mut last_reconnect, &cache_bg, true);
+                                    match vd.as_ref() {
+                                        Some(v) => $op(v),
+                                        None => first,
+                                    }
+                                }
+                                other => other,
+                            }
+                        }};
+                    }
+
                     match job {
                         Job::MoveWindow {
                             handle,
@@ -67,60 +136,77 @@ impl VdWorker {
                             switch_to,
                             reply,
                         } => {
-                            let mut moved = false;
-                            let res = match vd.window_desktop_id(handle) {
-                                Some(cur) if cur == target || cur.is_pinned_all_desktops() => Ok(()),
-                                _ => {
-                                    let r = vd.move_window_to_desktop(handle, target);
-                                    if r.is_ok() {
-                                        moved = true;
+                            let res = with_vd!(|v: &VirtualDesktops| {
+                                let mut moved = false;
+                                let r = match v.window_desktop_id(handle) {
+                                    Some(cur) if cur == target || cur.is_pinned_all_desktops() => {
+                                        Ok(())
                                     }
-                                    r
+                                    _ => {
+                                        let mr = v.move_window_to_desktop(handle, target);
+                                        if mr.is_ok() {
+                                            moved = true;
+                                        }
+                                        mr
+                                    }
+                                };
+                                if moved && switch_to && v.current_desktop_id() != Some(target) {
+                                    let _ = v.switch_desktop_by_id(target);
                                 }
-                            };
-                            if moved && switch_to && vd.current_desktop_id() != Some(target) {
-                                let _ = vd.switch_desktop_by_id(target);
-                            }
+                                r
+                            });
                             if let Some(r) = reply {
                                 let _ = r.send(res);
                             }
                         }
                         Job::RefreshDesktops(reply) => {
-                            let res = vd.desktops();
+                            let res = with_vd!(|v: &VirtualDesktops| v.desktops());
                             if let Ok(ref list) = res {
                                 *cache_bg.lock().unwrap() = list.clone();
                             }
                             let _ = reply.send(res);
                         }
                         Job::WindowDesktop(handle, reply) => {
-                            let _ = reply.send(vd.window_desktop_id(handle));
+                            let res = vd.as_ref().and_then(|v| v.window_desktop_id(handle));
+                            let _ = reply.send(res);
                         }
                         Job::CurrentDesktop(reply) => {
-                            let _ = reply.send(vd.current_desktop_id());
+                            let res = vd.as_ref().and_then(|v| v.current_desktop_id());
+                            let _ = reply.send(res);
                         }
                         Job::SwitchDesktop(index, reply) => {
-                            let _ = reply.send(vd.switch_desktop(index));
+                            let res = with_vd!(|v: &VirtualDesktops| v.switch_desktop(index));
+                            let _ = reply.send(res);
                         }
                         Job::SwitchDesktopById(target, reply) => {
-                            let _ = reply.send(vd.switch_desktop_by_id(target));
+                            let res = with_vd!(|v: &VirtualDesktops| v.switch_desktop_by_id(target));
+                            let _ = reply.send(res);
                         }
                         Job::CreateDesktop(name, reply) => {
-                            let res = vd.create_desktop(name.as_deref());
-                            if let Ok(list) = vd.desktops() {
+                            let res =
+                                with_vd!(|v: &VirtualDesktops| v.create_desktop(name.as_deref()));
+                            if let Some(ref v) = vd
+                                && let Ok(list) = v.desktops()
+                            {
                                 *cache_bg.lock().unwrap() = list;
                             }
                             let _ = reply.send(res);
                         }
                         Job::RemoveDesktop(index, reply) => {
-                            let res = vd.remove_desktop(index);
-                            if let Ok(list) = vd.desktops() {
+                            let res = with_vd!(|v: &VirtualDesktops| v.remove_desktop(index));
+                            if let Some(ref v) = vd
+                                && let Ok(list) = v.desktops()
+                            {
                                 *cache_bg.lock().unwrap() = list;
                             }
                             let _ = reply.send(res);
                         }
                         Job::RenameDesktop(index, name, reply) => {
-                            let res = vd.set_desktop_name(index, &name);
-                            if let Ok(list) = vd.desktops() {
+                            let res =
+                                with_vd!(|v: &VirtualDesktops| v.set_desktop_name(index, &name));
+                            if let Some(ref v) = vd
+                                && let Ok(list) = v.desktops()
+                            {
                                 *cache_bg.lock().unwrap() = list;
                             }
                             let _ = reply.send(res);
